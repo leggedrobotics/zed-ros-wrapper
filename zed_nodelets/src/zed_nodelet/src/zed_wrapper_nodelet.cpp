@@ -18,6 +18,7 @@
 //
 ///////////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <sstream>
@@ -59,6 +60,8 @@ ZEDWrapperNodelet::~ZEDWrapperNodelet()
     mDevicePollThread.join();
   }
 
+  finishBagEncoding();  // the grab thread has stopped submitting: write what is still queued
+
   if (mPcThread.joinable())
   {
     mPcThread.join();
@@ -77,6 +80,14 @@ ZEDWrapperNodelet::~ZEDWrapperNodelet()
   std::cerr << "ZED " << mZedSerialNumber << " closed." << std::endl;
 
   // std::cerr << "ZED Nodelet '" << getName().c_str() << "' correctly stopped" << std::endl;
+}
+
+void ZEDWrapperNodelet::finishBagEncoding()
+{
+  if (mBagEncoder)
+  {
+    mBagEncoder->finish();
+  }
 }
 
 void ZEDWrapperNodelet::onInit()
@@ -182,6 +193,18 @@ void ZEDWrapperNodelet::onInit()
       outBag_images.open(outBagPathImages_, rosbag::bagmode::Write);
       outBag_images.setCompression(rosbag::compression::LZ4);
     }
+
+    // JPEG/PNG encoding of a frame overlaps the grab of the next one; the bag writes keep their order. 16 pending
+    // jobs (4 per frame: left, right, depth, confidence) hold at most ~4 frames of raw images in memory.
+    int encoderThreads = 4;
+    mNhNs.getParam("general/bag_encoder_threads", encoderThreads);
+    encoderThreads = std::max(1, std::min(encoderThreads, 16));
+    mBagEncoder.reset(new OrderedBagEncoder(static_cast<size_t>(encoderThreads), 16));
+    NODELET_INFO_STREAM(" * Bag image encoder threads\t-> " << encoderThreads);
+
+    // A non-realtime SVO replay that saves bags is a batch conversion: the publish rate cap does not apply.
+    mUnthrottledReplay = !mSvoFilepath.empty() && !mSvoRealtime;
+    NODELET_INFO_STREAM(" * Replay throttled to pub_frame_rate\t-> " << (mUnthrottledReplay ? "NO" : "YES"));
   }
   else
   {
@@ -2702,12 +2725,7 @@ void ZEDWrapperNodelet::publishImage(sensor_msgs::ImagePtr imgMsgPtr, sl::Mat im
   {
     if (saveName != "")
     {
-      sensor_msgs::CompressedImage compressedImage;
-      compressedImage.header = imgMsgPtr->header;
-      compressedImage.format = sensor_msgs::image_encodings::BGR8;
-
-      // Directly share the image data to avoid copies
-      // cv_bridge::CvImageConstPtr cvImagePtr = cv_bridge::toCvShare(imgMsgPtr, sensor_msgs::image_encodings::BGR8);
+      std_msgs::Header header = imgMsgPtr->header;
 
       // Check if the image is empty
       if (imgMsgPtr->data.empty() || imgMsgPtr->height == 0 || imgMsgPtr->width == 0)
@@ -2716,99 +2734,74 @@ void ZEDWrapperNodelet::publishImage(sensor_msgs::ImagePtr imgMsgPtr, sl::Mat im
         return;
       }
 
-      cv_bridge::CvImagePtr cvImagePtr = cv_bridge::toCvCopy(imgMsgPtr, sensor_msgs::image_encodings::BGR8);
-
-      if (flipImage_)
+      std::string imageTopicName = "";
+      std::string camInfoTopicName = "";
+      if (saveName.find("left") != std::string::npos)
       {
-        cv::Point2f center(cvImagePtr->image.cols / 2.0F, cvImagePtr->image.rows / 2.0F);
-        cv::Mat rot_mat = cv::getRotationMatrix2D(center, 180.0, 1.0);
-        cv::warpAffine(cvImagePtr->image, cvImagePtr->image, rot_mat, cvImagePtr->image.size());
+        imageTopicName = saveUnrectified_ ? topicNames_.left_raw : topicNames_.left;
+        camInfoTopicName = saveUnrectified_ ? topicNames_.left_raw_cam_info : topicNames_.left_cam_info;
       }
-
-      if (compressionType_ == "png")
+      else if (saveName.find("right") != std::string::npos)
       {
-        // PNG compression level, 9 == full , 0  == none
-        compressedImage.format += ";png compressed bgr8";
-        std::vector<int> param = { cv::IMWRITE_PNG_COMPRESSION, 4 };
-        cv::imencode(".png", cvImagePtr->image, compressedImage.data, param);
-        // decompressAndSave(compressedImage.data, "png");
-      }
-      else if ((compressionType_ == "jpeg") || (compressionType_ == "jpg"))
-      {
-        compressedImage.format += ";jpg compressed bgr8";
-        std::vector<int> param = { cv::IMWRITE_JPEG_QUALITY, 95 };
-        cv::imencode(".jpg", cvImagePtr->image, compressedImage.data, param);
-        // decompressAndSave(compressedImage.data, "jpeg");
+        imageTopicName = saveUnrectified_ ? topicNames_.right_raw : topicNames_.right;
+        camInfoTopicName = saveUnrectified_ ? topicNames_.right_raw_cam_info : topicNames_.right_cam_info;
       }
       else
       {
-        NODELET_ERROR("UNDEFINED COMPRESSION TYPE. Please set 'compressionType' parameter to 'png' or 'jpg'");
+        NODELET_ERROR("Invalid saveName: %s", saveName.c_str());
+        return;
       }
-      if (saveUnrectified_)
+
+      if (offsetTime_ && (mOffsetTimeSec_ > 0))
       {
-        std::string imageTopicName = "";
-        std::string camInfoTopicName = "";
-        if (saveName.find("left") != std::string::npos)
+        // If the offset time is set, we need to adjust the timestamp
+        header.stamp = header.stamp + ros::Duration(mOffsetTimeSec_);
+        camInfoMsg->header.stamp = camInfoMsg->header.stamp + ros::Duration(mOffsetTimeSec_);
+      }
+
+      // Encode and write off the grab thread. The CameraInfo member is reused by the next frame: write a copy.
+      sensor_msgs::ImageConstPtr source = imgMsgPtr;
+      auto info = boost::make_shared<sensor_msgs::CameraInfo>(*camInfoMsg);
+      const std::string compression = compressionType_;
+      const bool flip = flipImage_;
+      mBagEncoder->submit([this, source, header, info, imageTopicName, camInfoTopicName, compression, flip]() {
+        auto compressedImage = boost::make_shared<sensor_msgs::CompressedImage>();
+        compressedImage->header = header;
+        compressedImage->format = sensor_msgs::image_encodings::BGR8;
+
+        cv_bridge::CvImagePtr cvImagePtr = cv_bridge::toCvCopy(source, sensor_msgs::image_encodings::BGR8);
+
+        if (flip)
         {
-          imageTopicName = topicNames_.left_raw;
-          camInfoTopicName = topicNames_.left_raw_cam_info;
+          // Exact 180 deg rotation (index reversal) before the single encode; warpAffine about (w/2, h/2) shifted
+          // every pixel by one and interpolated.
+          cv::flip(cvImagePtr->image, cvImagePtr->image, -1);
         }
-        else if (saveName.find("right") != std::string::npos)
+
+        if (compression == "png")
         {
-          imageTopicName = topicNames_.right_raw;
-          camInfoTopicName = topicNames_.right_raw_cam_info;
+          // PNG compression level, 9 == full , 0  == none
+          compressedImage->format += ";png compressed bgr8";
+          std::vector<int> param = { cv::IMWRITE_PNG_COMPRESSION, 4 };
+          cv::imencode(".png", cvImagePtr->image, compressedImage->data, param);
+        }
+        else if ((compression == "jpeg") || (compression == "jpg"))
+        {
+          compressedImage->format += ";jpg compressed bgr8";
+          std::vector<int> param = { cv::IMWRITE_JPEG_QUALITY, 95 };
+          cv::imencode(".jpg", cvImagePtr->image, compressedImage->data, param);
         }
         else
         {
-          NODELET_ERROR("Invalid saveName: %s", saveName.c_str());
-          return;
+          NODELET_ERROR("UNDEFINED COMPRESSION TYPE. Please set 'compressionType' parameter to 'png' or 'jpg'");
         }
 
-        std::lock_guard<std::mutex> lock(mImageRosBagMutex);
-        if (offsetTime_ && (mOffsetTimeSec_ > 0))
-        {
-          // If the offset time is set, we need to adjust the timestamp
-          compressedImage.header.stamp = compressedImage.header.stamp + ros::Duration(mOffsetTimeSec_);
-          camInfoMsg->header.stamp = camInfoMsg->header.stamp + ros::Duration(mOffsetTimeSec_);
-          // compressedImage.header.stamp = ros::Time(compressedImage.header.stamp.toSec() * 10.0);
-          // camInfoMsg->header.stamp = ros::Time(camInfoMsg->header.stamp.toSec() * 10.0);
-
-        }
-        outBag_images.write(imageTopicName, compressedImage.header.stamp, compressedImage);
-        outBag_images.write(camInfoTopicName, camInfoMsg->header.stamp, *camInfoMsg);
-      }
-      else
-      {
-        std::string imageTopicName = "";
-        std::string camInfoTopicName = "";
-        if (saveName.find("left") != std::string::npos)
-        {
-          imageTopicName = topicNames_.left;
-          camInfoTopicName = topicNames_.left_cam_info;
-        }
-        else if (saveName.find("right") != std::string::npos)
-        {
-          imageTopicName = topicNames_.right;
-          camInfoTopicName = topicNames_.right_cam_info;
-        }
-        else
-        {
-          NODELET_ERROR("Invalid saveName: %s", saveName.c_str());
-          return;
-        }
-
-        std::lock_guard<std::mutex> lock(mImageRosBagMutex);
-        if (offsetTime_ && (mOffsetTimeSec_ > 0))
-        {
-          // If the offset time is set, we need to adjust the timestamp
-          compressedImage.header.stamp = compressedImage.header.stamp + ros::Duration(mOffsetTimeSec_);
-          camInfoMsg->header.stamp = camInfoMsg->header.stamp + ros::Duration(mOffsetTimeSec_);
-          // compressedImage.header.stamp = ros::Time(compressedImage.header.stamp.toSec() * 10.0);
-          // camInfoMsg->header.stamp = ros::Time(camInfoMsg->header.stamp.toSec() * 10.0);
-        }
-        outBag_images.write(imageTopicName, compressedImage.header.stamp, compressedImage);
-        outBag_images.write(camInfoTopicName, camInfoMsg->header.stamp, *camInfoMsg);
-      }
+        return OrderedBagEncoder::Write([this, compressedImage, info, imageTopicName, camInfoTopicName]() {
+          std::lock_guard<std::mutex> lock(mImageRosBagMutex);
+          outBag_images.write(imageTopicName, compressedImage->header.stamp, *compressedImage);
+          outBag_images.write(camInfoTopicName, info->header.stamp, *info);
+        });
+      });
     }
   }
 
@@ -2870,12 +2863,9 @@ void ZEDWrapperNodelet::publishDepth(sensor_msgs::ImagePtr imgMsgPtr, sl::Mat de
 
   if (saveRosbags_)
   {
-    // Use OpenCV to encode the depth image as PNG
-    sensor_msgs::CompressedImage pngCompressedImage;
-    pngCompressedImage.header = imgMsgPtr->header;
-    pngCompressedImage.format = "16UC1_compressed_png";
+    std_msgs::Header header = imgMsgPtr->header;
 
-    // Convert ROS image message to OpenCV image
+    // Shares the message's pixels (no copy); keeps the message alive until the encoder is done with it.
     cv_bridge::CvImageConstPtr cv_ptr;
     try {
       cv_ptr = cv_bridge::toCvShare(imgMsgPtr, sensor_msgs::image_encodings::TYPE_32FC1);
@@ -2884,8 +2874,8 @@ void ZEDWrapperNodelet::publishDepth(sensor_msgs::ImagePtr imgMsgPtr, sl::Mat de
       return;
     }
 
-    cv::Mat depthImage = cv_ptr->image;
-    if (flipImage_)
+    const bool flip = flipImage_;
+    if (flip)
     {
       std::string flippedFrameId = mDepthOptFrameId;
       size_t pos = flippedFrameId.find("left");
@@ -2893,65 +2883,37 @@ void ZEDWrapperNodelet::publishDepth(sensor_msgs::ImagePtr imgMsgPtr, sl::Mat de
         flippedFrameId.replace(pos, 4, "right");
       }
       mDepthCamInfoMsg->header.frame_id = flippedFrameId;
-      pngCompressedImage.header.frame_id = flippedFrameId;
-      cv::Point2f center(depthImage.cols / 2.0F, depthImage.rows / 2.0F);
-      cv::Mat rot_mat = cv::getRotationMatrix2D(center, 180.0, 1.0);
-      cv::warpAffine(depthImage, depthImage, rot_mat, depthImage.size());
+      header.frame_id = flippedFrameId;
     }
 
-    // Convert float32 depth to 16UC1 for PNG compression (scale to millimeters)
-    cv::Mat depth16u;
-    depthImage.convertTo(depth16u, CV_16UC1, 1000.0); // meters to millimeters
+    // Encode and write off the grab thread. The CameraInfo member is reused by the next frame: write a copy.
+    auto info = boost::make_shared<sensor_msgs::CameraInfo>(*mDepthCamInfoMsg);
+    mBagEncoder->submit([this, cv_ptr, header, info, flip]() {
+      cv::Mat depthImage = cv_ptr->image;
+      if (flip)
+      {
+        cv::Mat flipped;
+        cv::flip(depthImage, flipped, -1);  // exact; the shared message buffer is left untouched
+        depthImage = flipped;
+      }
 
-    static std::vector<int> params = {cv::IMWRITE_PNG_COMPRESSION, 5}; // 0 = no compression, 9 = max
-    cv::imencode(".png", depth16u, pngCompressedImage.data, params);
+      // Convert float32 depth to 16UC1 for PNG compression (scale to millimeters)
+      cv::Mat depth16u;
+      depthImage.convertTo(depth16u, CV_16UC1, 1000.0);  // meters to millimeters
 
+      // Lossless 16-bit PNG: level 1 (fastest deflate) decodes to the same pixels as any other level.
+      auto pngCompressedImage = boost::make_shared<sensor_msgs::CompressedImage>();
+      pngCompressedImage->header = header;
+      pngCompressedImage->format = "16UC1_compressed_png";
+      static const std::vector<int> params = { cv::IMWRITE_PNG_COMPRESSION, 1 };  // 0 = no compression, 9 = max
+      cv::imencode(".png", depth16u, pngCompressedImage->data, params);
 
-    // Convert ZED 32FC1 depth (meters) to 16UC1 (millimeters).
-    // // Requirements:
-    // //  - 0 == invalid / out of range
-    // //  - 15.0 m must become exactly 15000 (if within max depth)
-    // //  - Use camera max depth (mCamMaxDepth) if available, else default 15 m cap
-    // cv_bridge::CvImageConstPtr cv_ptr =
-    //   cv_bridge::toCvShare(imgMsgPtr, sensor_msgs::image_encodings::TYPE_32FC1);
-    // const cv::Mat& depth_m = cv_ptr->image;  // float meters
-
-    // // Determine usable max depth (meters)
-    // float maxDepthM = (mCamMaxDepth > 0.f) ? static_cast<float>(mCamMaxDepth) : 15.0f;
-    // // We only care up to 15 m (or configured max); anything beyond set to 0
-    // // Prepare working copy
-    // cv::Mat work = depth_m.clone();
-
-    // // Replace NaNs with 0 (invalid)
-    // cv::patchNaNs(work, 0.f);
-
-    // // Invalidate non-positive
-    // work.setTo(0.f, work <= 0.f);
-
-    // // Invalidate beyond max depth
-    // work.setTo(0.f, work > maxDepthM);
-
-    // // Convert to millimeters (exact scaling 1e3). Values already filtered above.
-    // work *= 1000.f;
-
-    // // Round to nearest integer millimeter (adding 0.5 then truncating)
-    // // Only positive values need rounding; zeros remain zeros.
-    // work += 0.5f;
-
-    // // Final 16-bit image (0..maxDepthM*1000, here <= 15000)
-    // cv::Mat depth_mm_u16;
-    // work.convertTo(depth_mm_u16, CV_16U, 1.0);  // direct cast (already in mm)
-
-    // Encode as 16UC1 PNG
-    // rvlCompressedImage->format = "16UC1_compressed_png";
-    // std::vector<int> param = { cv::IMWRITE_PNG_COMPRESSION, 4 }; // 9=max compression
-    // cv::imencode(".png", depth_mm_u16, rvlCompressedImage->data, param);
-
-    {
-      std::lock_guard<std::mutex> lock(mDepthRosBagMutex);
-      outBag_depthAndConfidence.write(topicNames_.depth, pngCompressedImage.header.stamp, pngCompressedImage);
-      outBag_depthAndConfidence.write(topicNames_.depth_cam_info, mDepthCamInfoMsg->header.stamp, *mDepthCamInfoMsg);
-    }
+      return OrderedBagEncoder::Write([this, pngCompressedImage, info]() {
+        std::lock_guard<std::mutex> lock(mDepthRosBagMutex);
+        outBag_depthAndConfidence.write(topicNames_.depth, pngCompressedImage->header.stamp, *pngCompressedImage);
+        outBag_depthAndConfidence.write(topicNames_.depth_cam_info, info->header.stamp, *info);
+      });
+    });
   }
 
   if (mPubDepth.getNumSubscribers() > 0)
@@ -3893,9 +3855,7 @@ void ZEDWrapperNodelet::pubVideoDepth()
       static int conf_seq = 0;
 
       // Directly encode the confidence map to PNG without unnecessary conversions
-      sensor_msgs::CompressedImage pngCompressedConfImage;
-      pngCompressedConfImage.header = confMapMsg->header;
-      pngCompressedConfImage.format = "16UC1_compressed_png";  // Custom format for clarity
+      std_msgs::Header header = confMapMsg->header;
 
       // Use cv_bridge only for header and pointer, avoid copy if possible
       cv_bridge::CvImageConstPtr conf_cv_ptr;
@@ -3906,44 +3866,46 @@ void ZEDWrapperNodelet::pubVideoDepth()
         return;
       }
 
-      cv::Mat confImage = conf_cv_ptr->image;
-      if (flipImage_)
+      const bool flip = flipImage_;
+      if (flip)
       {
+        // The header above keeps the frame id it had before (as before this ran off the grab thread).
         std::string flippedConfFrameId = mConfidenceOptFrameId;
         size_t pos = flippedConfFrameId.find("left");;
         if (pos != std::string::npos) {
           flippedConfFrameId.replace(pos, 4, "right");;
         }
         mConfidenceOptFrameId = flippedConfFrameId;
-        cv::Point2f center(confImage.cols / 2.0F, confImage.rows / 2.0F);
-        cv::Mat rot_mat = cv::getRotationMatrix2D(center, 180.0, 1.0);
-        cv::warpAffine(confImage, confImage, rot_mat, confImage.size());
       }
 
-      // ZED confidence is in [1, 100], with larger values less reliable.
-      // Preserve those units: the depth scale (1000) would saturate values above 65.535.
-      cv::Mat conf16u;
-      confImage.convertTo(conf16u, CV_16UC1);
+      // Encode and write off the grab thread, after this frame's depth (the encoder keeps the order).
+      mBagEncoder->submit([this, conf_cv_ptr, header, flip]() {
+        cv::Mat confImage = conf_cv_ptr->image;
+        if (flip)
+        {
+          cv::Mat flipped;
+          cv::flip(confImage, flipped, -1);  // exact; the shared message buffer is left untouched
+          confImage = flipped;
+        }
 
-      static std::vector<int> conf_params = {cv::IMWRITE_PNG_COMPRESSION, 5};
-      cv::imencode(".png", conf16u, pngCompressedConfImage.data, conf_params);
+        // ZED confidence is in [1, 100], with larger values less reliable.
+        // Preserve those units: the depth scale (1000) would saturate values above 65.535.
+        cv::Mat conf16u;
+        confImage.convertTo(conf16u, CV_16UC1);
 
-      {
-        std::lock_guard<std::mutex> lock(mDepthRosBagMutex);
-        outBag_depthAndConfidence.write(topicNames_.confidence, pngCompressedConfImage.header.stamp, pngCompressedConfImage);
-      }
+        // Lossless 16-bit PNG: level 1 (fastest deflate) decodes to the same pixels as any other level.
+        auto pngCompressedConfImage = boost::make_shared<sensor_msgs::CompressedImage>();
+        pngCompressedConfImage->header = header;
+        pngCompressedConfImage->format = "16UC1_compressed_png";  // Custom format for clarity
+        static const std::vector<int> conf_params = { cv::IMWRITE_PNG_COMPRESSION, 1 };
+        cv::imencode(".png", conf16u, pngCompressedConfImage->data, conf_params);
 
-      // sensor_msgs::CompressedImage::Ptr rvlCompressedImage(new sensor_msgs::CompressedImage());
-      // rvlCompressedImage = encodeCompressedDepthImage(*confMapMsg, depthCompressionType_, mCamMaxDepth, 100.0, 0);
-      // rvlCompressedImage->header = confMapMsg->header;
-      // {
-      //   if (saveRosbags_)
-      //   {
-      //     std::lock_guard<std::mutex> lock(mDepthRosBagMutex);
-      //     outBag_depthAndConfidence.write(topicNames_.confidence, rvlCompressedImage->header.stamp,
-      //                                     *rvlCompressedImage);
-      //   }
-      // }
+        return OrderedBagEncoder::Write([this, pngCompressedConfImage]() {
+          std::lock_guard<std::mutex> lock(mDepthRosBagMutex);
+          outBag_depthAndConfidence.write(topicNames_.confidence, pngCompressedConfImage->header.stamp,
+                                          *pngCompressedConfImage);
+        });
+      });
 
       conf_seq++;
     }
@@ -4732,7 +4694,18 @@ void ZEDWrapperNodelet::device_poll_thread_func()
             NODELET_INFO_STREAM("\033[1;32mSVO file reached end successfully.\033[0m");
             // NODELET_WARN("Custom END_OF_SVOFILE_REACHED");
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            // Every bag write of this replay happens on this thread or the bag encoder: once the encoder has
+            // written its queue, nothing else is pending (no sleep needed before closing the bags).
+            std::chrono::steady_clock::time_point lastGrab = std::chrono::steady_clock::now();
+            finishBagEncoding();
+            if (mFrameCount > 0)
+            {
+              double grabSec = std::chrono::duration<double>(lastGrab - mReplayStart).count();
+              double drainSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastGrab).count();
+              NODELET_INFO("SVO replay: %lu frames grabbed in %.1f s (%.2f fps); bag encoding finished %.1f s later",
+                           static_cast<unsigned long>(mFrameCount), grabSec,
+                           grabSec > 0 ? static_cast<double>(mFrameCount) / grabSec : 0.0, drainSec);
+            }
 
             {
               if (savePropRosbag_)
@@ -4760,8 +4733,6 @@ void ZEDWrapperNodelet::device_poll_thread_func()
               }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
             // this->ZEDWrapperNodelet::~ZEDWrapperNodelet();
 
             ros::shutdown();
@@ -4787,6 +4758,7 @@ void ZEDWrapperNodelet::device_poll_thread_func()
           if (saveRosbags_)
           {
             NODELET_WARN("SVO reached the end. The node will be stopped.");
+            finishBagEncoding();
 
             if (savePropRosbag_)
             {
@@ -4889,6 +4861,10 @@ void ZEDWrapperNodelet::device_poll_thread_func()
         continue;
       }
 
+      if (mFrameCount == 0)
+      {
+        mReplayStart = std::chrono::steady_clock::now();
+      }
       mFrameCount++;
 
       // ----> Timestamp
@@ -5003,7 +4979,11 @@ void ZEDWrapperNodelet::device_poll_thread_func()
 
       double mean_elab_sec = mElabPeriodMean_sec->addValue(elab_usec / 1000000.);
 
-      if (!loop_rate.sleep())
+      if (mUnthrottledReplay)
+      {
+        // Non-realtime SVO replay saving bags: the next frame is grabbed at once (pub_frame_rate caps live data).
+      }
+      else if (!loop_rate.sleep())
       {
         static int count_warn = 0;
         if (mean_elab_sec > (1. / mPubFrameRate))
@@ -6737,9 +6717,7 @@ sensor_msgs::CompressedImage::Ptr ZEDWrapperNodelet::encodeCompressedDepthImage(
 
     if (flipImage_)
     {
-      cv::Point2f center(cv_ptr->image.cols / 2.0F, cv_ptr->image.rows / 2.0F);
-      cv::Mat rot_mat = cv::getRotationMatrix2D(center, 180.0, 1.0);
-      cv::warpAffine(cv_ptr->image, cv_ptr->image, rot_mat, cv_ptr->image.size());
+      cv::flip(cv_ptr->image, cv_ptr->image, -1);  // exact 180 deg rotation
     }
 
     const cv::Mat& depthImg = cv_ptr->image;

@@ -49,6 +49,7 @@
 #include <sl/Camera.hpp>
 
 #include "sl_tools.h"
+#include "ordered_bag_encoder.hpp"
 
 // Dynamic reconfiguration
 #include <zed_nodelets/ZedConfig.h>
@@ -84,6 +85,7 @@
 #include <stereo_msgs/DisparityImage.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -528,6 +530,11 @@ protected:
   rosbag::Bag outBag_tf;
   rosbag::Bag outBag_depthAndConfidence;
 
+  // Image/depth/confidence encoding and their bag writes, off the grab thread (declared after the bags: destroyed,
+  // and so drained, before them).
+  std::unique_ptr<OrderedBagEncoder> mBagEncoder;
+  void finishBagEncoding();
+
   TopicNames topicNames_;
 
 private:
@@ -693,6 +700,8 @@ private:
   int mSdkVerbose = 1;
   std::vector<std::vector<float>> mRoiParam;
   bool mSvoMode = false;
+  bool mUnthrottledReplay = false;  // SVO file, not real time, saving bags: grab as fast as possible
+  std::chrono::steady_clock::time_point mReplayStart;  // first successful grab of an SVO replay
   double mCamMinDepth;
   double mCamMaxDepth;
   std::string mClickedPtTopic = "/clicked_point";

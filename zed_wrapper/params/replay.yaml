@@ -18,7 +18,7 @@ general:
     saved_image_compression_type: jpg                           # Compression type png or jpg. Not used if `save_grandtour_rosbags` is false
     saved_depth_compression_type: png                           # Grand Tour bags use plain 16-bit PNG: depth in mm, confidence in SDK units [1, 100].
     pub_downscale_factor:       1.0                             # rescale factor used to rescale image before publishing when 'pub_resolution' is 'CUSTOM'
-    pub_frame_rate:             15.0                            # Pub level maxed-out but overridden when bag saving is enabled
+    pub_frame_rate:             15.0                            # Live publish rate cap; a non-realtime SVO replay that saves bags is not throttled
     flip_images:                false                            # Legacy 180-degree image rotation and side swap; does not update calibration. Keep false for calibrated exports.
     save_unrectified:           false                            # Save unrectified images
     use_public_namespace:       true                            # Use public namespace for topics
